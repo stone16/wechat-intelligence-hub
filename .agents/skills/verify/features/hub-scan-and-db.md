@@ -19,7 +19,7 @@ Users invoke `skills/wechat-intelligence-hub/scripts/hub.sh` (`scan`, `db-status
 
 Observable end state:
 - `scan` exits `0`, creates a non-empty SQLite DB and >= 2 non-empty export files including `signals.json` (`messages == 3`, non-empty `signals` containing `想本周五前确认报价和排期`).
-- `db-status` reports exact `消息：3 条` (proving persistence rather than fixed label echo).
+- `db-status` matches the exact unindented full line `消息：3 条` in `stdout.splitlines()` (not the indented `runs.messages_count` line) and matches `SELECT COUNT(*) FROM messages == 3` in SQLite; a synthetic partial-write copy (1 row in `messages`, `runs.messages_count == 3`) proves `消息：1 条` matches while `消息：3 条` does not.
 - `db-search "900 USD"` returns both sender (`SynthPartner`) and independent message body (`想本周五前确认报价和排期`) beyond the echoed query string.
 - `feedback-add` followed by `feedback-list` reads back the exact target (`SynthPartner`) and note (`synthetic-roundtrip-ok`).
 - `scan` on a nonexistent file exits non-zero (`1`).

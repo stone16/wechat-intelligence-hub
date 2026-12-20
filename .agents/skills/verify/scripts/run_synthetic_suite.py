@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import fnmatch
 import hashlib
+import importlib.util
 import json
 import os
 import platform
@@ -584,7 +585,8 @@ def case_hub_scan_and_db_roundtrip(
         f"signals.json missing expected synthetic body: {signals_payload}",
     )
 
-    # Write-then-readback 1: db-status must prove exact written count (not just fixed label)
+    # Write-then-readback 1: db-status must match exact unindented full line (not indented runs.messages_count)
+    # and match the actual SQLite messages table row count.
     p_status = run_cmd(
         hub + ["db-status", "--db", str(db_path)],
         env=sb.env,
@@ -593,9 +595,38 @@ def case_hub_scan_and_db_roundtrip(
         exit_codes_log=codes,
     )
     assert_true(p_status.returncode == 0, f"db-status failed: {p_status.stderr}")
+    status_lines = p_status.stdout.splitlines()
     assert_true(
-        "消息：3 条" in p_status.stdout,
-        f"db-status did not prove exact 3 written messages: {p_status.stdout!r}",
+        "消息：3 条" in status_lines,
+        f"db-status did not prove exact full-line 3 persisted messages: {status_lines!r}",
+    )
+    with sqlite3.connect(db_path) as conn:
+        actual_rows = conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
+    assert_true(actual_rows == 3, f"SQLite messages table expected 3 rows, got {actual_rows}")
+
+    # Synthetic partial-write negative check: copy DB, delete 2 message rows while leaving runs.messages_count=3,
+    # and prove full-line db-status reports exact persisted count (1) and does NOT match "消息：3 条".
+    partial_db = sb.root / "hub_intel_partial.db"
+    shutil.copy2(db_path, partial_db)
+    with sqlite3.connect(partial_db) as conn:
+        conn.execute(
+            "DELETE FROM messages WHERE rowid NOT IN (SELECT rowid FROM messages ORDER BY rowid LIMIT 1)"
+        )
+        conn.commit()
+        partial_rows = conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
+    assert_true(partial_rows == 1, f"partial-write fixture expected 1 row, got {partial_rows}")
+    p_partial = run_cmd(
+        hub + ["db-status", "--db", str(partial_db)],
+        env=sb.env,
+        cwd=sb.repo_root,
+        commands_log=cmds,
+        exit_codes_log=codes,
+    )
+    assert_true(p_partial.returncode == 0, f"partial db-status failed: {p_partial.stderr}")
+    partial_lines = p_partial.stdout.splitlines()
+    assert_true(
+        "消息：1 条" in partial_lines and "消息：3 条" not in partial_lines,
+        f"partial-write db-status failed exact full-line separation: {partial_lines!r}",
     )
 
     # Write-then-readback 2: db-search must return body/sender BEYOND the echoed query term
@@ -693,7 +724,7 @@ def case_hub_reader_integration_and_export(
         f"wechat-scan signals.json missing synthetic body: {wscan_payload}",
     )
 
-    # Prove wechat-scan actually persisted messages into reader_hub.db via write-then-readback
+    # Prove wechat-scan actually persisted messages into reader_hub.db via exact full-line db-status + SQLite count
     p_wstatus = run_cmd(
         hub + ["db-status", "--db", str(db_path)],
         env=sb.env,
@@ -702,10 +733,14 @@ def case_hub_reader_integration_and_export(
         exit_codes_log=codes,
     )
     assert_true(p_wstatus.returncode == 0, f"reader_hub db-status failed: {p_wstatus.stderr}")
+    wstatus_lines = p_wstatus.stdout.splitlines()
     assert_true(
-        "消息：2 条" in p_wstatus.stdout,
-        f"wechat-scan db-status did not prove 2 persisted messages: {p_wstatus.stdout!r}",
+        "消息：2 条" in wstatus_lines,
+        f"wechat-scan db-status did not prove exact full-line 2 persisted messages: {wstatus_lines!r}",
     )
+    with sqlite3.connect(db_path) as conn:
+        wactual_rows = conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
+    assert_true(wactual_rows == 2, f"reader_hub SQLite messages table expected 2 rows, got {wactual_rows}")
 
     p_wsearch = run_cmd(
         hub + ["db-search", "800 USD", "--db", str(db_path)],
@@ -720,8 +755,12 @@ def case_hub_reader_integration_and_export(
         f"wechat-scan db-search did not read back persisted message body: {p_wsearch.stdout!r}",
     )
 
-    # 2. Render flagship HTML bundle: succeed with nh3, or fail closed without nh3 (no unsafe HTML fallback).
+    # 2. render-bundle boundary check:
+    # Full HTML generation requires optional nh3 + pandoc + semantic report layout (out of synthetic scope).
+    # When nh3 is absent, verify fail-closed security refusal (no unsafe HTML fallback).
+    # When nh3 is present, verify render-bundle cleanly rejects a non-semantic scan dir without writing HTML.
     bundle_html = out_dir / "synthetic-bundle.html"
+    has_nh3 = importlib.util.find_spec("nh3") is not None
     p_bundle = run_cmd(
         hub + ["render-bundle", str(out_dir), "--out", str(bundle_html), "--title", "Synthetic Verify Bundle"],
         env=sb.env,
@@ -729,18 +768,22 @@ def case_hub_reader_integration_and_export(
         commands_log=cmds,
         exit_codes_log=codes,
     )
-    if p_bundle.returncode == 0:
-        assert_true(bundle_html.is_file() and bundle_html.stat().st_size > 200, "bundle HTML missing or too small")
-        html_text = bundle_html.read_text(encoding="utf-8")
-        assert_true("Synthetic Verify Bundle" in html_text, "bundle HTML missing expected title")
-        bundle_status = f"html_bytes={bundle_html.stat().st_size}"
-    else:
+    assert_true(
+        p_bundle.returncode != 0 and not bundle_html.exists(),
+        f"render-bundle unexpectedly succeeded or wrote HTML without semantic report/pandoc: rc={p_bundle.returncode}",
+    )
+    if not has_nh3:
         assert_true(
             "nh3" in p_bundle.stderr and "unsafe HTML fallback is disabled" in p_bundle.stderr,
-            f"render-bundle failed unexpectedly: rc={p_bundle.returncode} stderr={p_bundle.stderr}",
+            f"render-bundle failed unexpectedly without nh3: rc={p_bundle.returncode} stderr={p_bundle.stderr}",
         )
-        assert_true(not bundle_html.exists(), "render-bundle should not write unsafe HTML when nh3 is absent")
         bundle_status = "fail_closed_no_nh3"
+    else:
+        assert_true(
+            "没有可发布的语义报告" in p_bundle.stderr or "pandoc" in p_bundle.stderr,
+            f"render-bundle failed unexpectedly with nh3 installed: rc={p_bundle.returncode} stderr={p_bundle.stderr}",
+        )
+        bundle_status = "not_executed_html_requires_semantic_report_and_pandoc"
 
     # 3. Vault status + vault-scan with bundled fictional fake_vault_cli.py
     p_vstat = run_cmd(
